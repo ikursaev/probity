@@ -124,6 +124,30 @@ describe('codex', () => {
     expect(verdict.meta).toEqual({ inputTokens: 200, outputTokens: 40 })
   })
 
+  it('attaches the cached input token count so a debug log shows cache hits', async () => {
+    const client = codex({
+      codex: fakeCodex({
+        run: () =>
+          Promise.resolve({
+            finalResponse: '{"kind":"pass","reason":"ok"}',
+            usage: {
+              input_tokens: 200,
+              cached_input_tokens: 150,
+              output_tokens: 40,
+            },
+          }),
+      }),
+    })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict.meta).toEqual({
+      inputTokens: 200,
+      cachedInputTokens: 150,
+      outputTokens: 40,
+    })
+  })
+
   it("starts the installed codex CLI for the 'system' executable with the minimal profile", async () => {
     const sandbox = await createSandbox({})
     const created = captureCreated()
@@ -388,7 +412,11 @@ function fakeCodex(
   opts: {
     run?: () => Promise<{
       finalResponse: string
-      usage?: { input_tokens?: number; output_tokens?: number } | null
+      usage?: {
+        input_tokens?: number
+        cached_input_tokens?: number
+        output_tokens?: number
+      } | null
     }>
     finalResponse?: string
   } = {},

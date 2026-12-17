@@ -20,10 +20,7 @@ type CodexLike = {
   startThread(options?: ThreadOptions): {
     run(input: string): Promise<{
       finalResponse: string
-      usage?: {
-        input_tokens?: number
-        output_tokens?: number
-      } | null
+      usage?: CodexUsage | null
     }>
   }
 }
@@ -208,17 +205,27 @@ async function createInstance(
   return new mod.Codex(options)
 }
 
+type CodexUsage = {
+  input_tokens?: number
+  cached_input_tokens?: number
+  output_tokens?: number
+}
+
 type CodexMeta = {
   inputTokens?: number
+  cachedInputTokens?: number
   outputTokens?: number
 }
 
 function buildMeta(
-  usage: { input_tokens?: number; output_tokens?: number } | null | undefined,
+  usage: CodexUsage | null | undefined,
 ): CodexMeta | undefined {
   const meta: CodexMeta = {}
   if (usage && typeof usage.input_tokens === 'number') {
     meta.inputTokens = usage.input_tokens
+  }
+  if (usage && typeof usage.cached_input_tokens === 'number') {
+    meta.cachedInputTokens = usage.cached_input_tokens
   }
   if (usage && typeof usage.output_tokens === 'number') {
     meta.outputTokens = usage.output_tokens
