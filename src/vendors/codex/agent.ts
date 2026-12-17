@@ -49,8 +49,12 @@ type CodexLike = {
  *   text, the multi-agent, environment, permissions and collaboration
  *   messages, the apps listing and the skills block are left out of the
  *   prompt, because a validator run answers one short question and none
- *   of them reaches the verdict. A configured key wins over the profile;
- *   nested objects merge key by key.
+ *   of them reaches the verdict. The shell and image-viewing tools are
+ *   off too: no recorded validator run called a tool. A configured key
+ *   wins over the profile; nested objects merge key by key. When Codex
+ *   rejects a profile key ("unknown configuration field"), the run is
+ *   repeated once with only this `config`, and the verdict's `meta`
+ *   carries `minimalProfileRejected: true`.
  */
 export type CodexOptions = {
   executable?: string
@@ -89,6 +93,8 @@ export const MINIMAL_PROFILE: CodexConfig = {
     apps: false,
     sleep_tool: false,
     deferred_tool_world_state: false,
+    shell_tool: false,
+    view_image: false,
   },
   skills: { include_instructions: false },
 }
@@ -163,31 +169,72 @@ function holdsInstructions(file: string): boolean {
 }
 
 export function codex(deps: CodexDeps & CodexOptions = {}): Agent {
+  const threadOptions: ThreadOptions = {
+    skipGitRepoCheck: true,
+    sandboxMode: 'read-only',
+    approvalPolicy: 'never',
+    networkAccessEnabled: false,
+    webSearchEnabled: false,
+    ...(deps.model === undefined ? {} : { model: deps.model }),
+    modelReasoningEffort: deps.reasoningEffort ?? 'low',
+  }
   return {
     reason: (prompt) =>
       toVerdict(async () => {
-        const instance = deps.codex ?? (await createInstance(deps))
-        const thread = instance.startThread({
-          skipGitRepoCheck: true,
-          sandboxMode: 'read-only',
-          approvalPolicy: 'never',
-          networkAccessEnabled: false,
-          webSearchEnabled: false,
-          ...(deps.model === undefined ? {} : { model: deps.model }),
-          modelReasoningEffort: deps.reasoningEffort ?? 'low',
-        })
-        const turn = await thread.run(prompt)
-        const meta = buildMeta(turn.usage)
-        return meta
-          ? { text: turn.finalResponse, meta }
-          : { text: turn.finalResponse }
+        const first = await attempt(deps, true, threadOptions, prompt)
+        if (first.ok) return first.result
+        if (!isUnknownField(first.error)) throw first.error
+        const second = await attempt(deps, false, threadOptions, prompt)
+        if (!second.ok) throw second.error
+        return {
+          text: second.result.text,
+          meta: { ...second.result.meta, minimalProfileRejected: true },
+        }
       }),
   }
 }
 
+type Attempt =
+  | { ok: true; result: { text: string; meta?: CodexMeta } }
+  | { ok: false; error: unknown }
+
+/**
+ * One validator run, with or without the minimal profile. The thread
+ * options (sandbox, approval, network, web search) are the same either
+ * way: they never come from the config.
+ */
+async function attempt(
+  deps: CodexDeps & CodexOptions,
+  minimal: boolean,
+  threadOptions: ThreadOptions,
+  prompt: string,
+): Promise<Attempt> {
+  try {
+    const instance = deps.codex ?? (await createInstance(deps, minimal))
+    const turn = await instance.startThread(threadOptions).run(prompt)
+    const meta = buildMeta(turn.usage)
+    const result = meta
+      ? { text: turn.finalResponse, meta }
+      : { text: turn.finalResponse }
+    return { ok: true, result }
+  } catch (error) {
+    return { ok: false, error }
+  }
+}
+
+/**
+ * Codex 0.177 and later reject a `--config` key they do not know before
+ * any model call ("unknown configuration field ..."). That is the only
+ * error the validator answers by running once more without the profile.
+ */
+function isUnknownField(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.includes('unknown configuration field')
+}
+
 function minimalProfile(tmpDir: string): CodexConfig {
   return {
-    ...MINIMAL_PROFILE,
+    ...structuredClone(MINIMAL_PROFILE),
     model_instructions_file: materializeInstructions(tmpDir),
   }
 }
@@ -196,7 +243,8 @@ function minimalProfile(tmpDir: string): CodexConfig {
  * The Codex config the validator runs with when `config` is not set:
  * `MINIMAL_PROFILE` plus `model_instructions_file`, with the file
  * written. For a consumer that wants to check the profile against its
- * own Codex setup.
+ * own Codex setup. The result is a deep copy: changing it leaves the
+ * default alone.
  */
 export function codexMinimalProfile(): Record<string, unknown> {
   return minimalProfile(tmpdir())
@@ -204,16 +252,16 @@ export function codexMinimalProfile(): Record<string, unknown> {
 
 async function createInstance(
   deps: CodexDeps & CodexOptions,
+  minimal: boolean,
 ): Promise<CodexLike> {
   const executable = resolveExecutable('codex', deps)
-  const config = mergeConfig(
-    minimalProfile(deps.tmpDir ?? tmpdir()),
-    deps.config ?? {},
-  )
-  const options =
-    executable === undefined
-      ? { config }
-      : { codexPathOverride: executable, config }
+  const config = minimal
+    ? mergeConfig(minimalProfile(deps.tmpDir ?? tmpdir()), deps.config ?? {})
+    : deps.config
+  const options = {
+    ...(executable === undefined ? {} : { codexPathOverride: executable }),
+    ...(config === undefined ? {} : { config }),
+  }
   if (deps.createCodex) return deps.createCodex(options)
   const mod = await import('@openai/codex-sdk')
   return new mod.Codex(options)
@@ -229,6 +277,7 @@ type CodexMeta = {
   inputTokens?: number
   cachedInputTokens?: number
   outputTokens?: number
+  minimalProfileRejected?: boolean
 }
 
 function buildMeta(

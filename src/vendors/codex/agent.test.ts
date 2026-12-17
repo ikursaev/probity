@@ -11,12 +11,16 @@ import {
 import { basename, dirname, join } from 'node:path'
 
 import type { ThreadOptions } from '@openai/codex-sdk'
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 
 import { createSandbox } from '../../../test/helpers/sandbox.js'
-import { codex, type CodexConfig } from './agent.js'
+import { codex, codexMinimalProfile, type CodexConfig } from './agent.js'
 
 describe('codex', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   it('returns the verdict parsed from the thread final response', async () => {
     const client = codex({
       codex: fakeCodex({
@@ -177,9 +181,157 @@ describe('codex', () => {
         apps: false,
         sleep_tool: false,
         deferred_tool_world_state: false,
+        shell_tool: false,
+        view_image: false,
       },
       skills: { include_instructions: false },
     })
+  })
+
+  it('returns a profile a caller can change without changing the default', () => {
+    const first = codexMinimalProfile()
+    const features = first.features as Record<string, unknown>
+    features.apps = true
+    features.added = true
+
+    const second = codexMinimalProfile()
+
+    expect(second.features).toMatchObject({ apps: false })
+    expect(second.features).not.toHaveProperty('added')
+  })
+
+  it('does not hand the default profile objects to the Codex instance', async () => {
+    const sandbox = await createSandbox({})
+    const created = captureCreated()
+    const client = codex({
+      tmpDir: sandbox.path,
+      createCodex: created.createCodex,
+    })
+    await client.reason('prompt')
+    const features = created.options[0]?.config?.features as Record<
+      string,
+      unknown
+    >
+    features.apps = true
+
+    const again = captureCreated()
+    await codex({
+      tmpDir: sandbox.path,
+      createCodex: again.createCodex,
+    }).reason('prompt')
+
+    expect(again.options[0]?.config?.features).toMatchObject({ apps: false })
+  })
+
+  it('runs again without the minimal profile when Codex rejects a profile key, and says so in meta', async () => {
+    const sandbox = await createSandbox({})
+    const rig = rejectingRig(1)
+    const client = codex({
+      tmpDir: sandbox.path,
+      createCodex: rig.createCodex,
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'high',
+    })
+
+    const verdict = await client.reason('rule prompt')
+
+    expect(verdict).toMatchObject({ kind: 'pass' })
+    expect(verdict.meta).toEqual({ minimalProfileRejected: true })
+    expect(rig.options).toHaveLength(2)
+    expect(rig.options[0]?.config).toHaveProperty('project_doc_max_bytes', 0)
+    expect(rig.options[1]).not.toHaveProperty('config')
+    expect(rig.threadOptions).toHaveLength(2)
+    expect(rig.threadOptions[1]).toEqual(rig.threadOptions[0])
+    expect(rig.threadOptions[1]).toMatchObject({
+      sandboxMode: 'read-only',
+      approvalPolicy: 'never',
+      networkAccessEnabled: false,
+      webSearchEnabled: false,
+      model: 'gpt-6.1-sol',
+      modelReasoningEffort: 'high',
+    })
+    expect(rig.inputs).toEqual(['rule prompt', 'rule prompt'])
+  })
+
+  it('keeps the usage counts next to the fallback flag', async () => {
+    const sandbox = await createSandbox({})
+    const rig = rejectingRig(1, { input_tokens: 90, output_tokens: 7 })
+    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict.meta).toEqual({
+      inputTokens: 90,
+      outputTokens: 7,
+      minimalProfileRejected: true,
+    })
+  })
+
+  it("keeps the user's config in the fallback run", async () => {
+    const sandbox = await createSandbox({})
+    const rig = rejectingRig(1)
+    const client = codex({
+      tmpDir: sandbox.path,
+      createCodex: rig.createCodex,
+      config: { agents: { enabled: true }, other: 'x' },
+    })
+
+    await client.reason('prompt')
+
+    expect(rig.options[1]?.config).toEqual({
+      agents: { enabled: true },
+      other: 'x',
+    })
+  })
+
+  it('keeps the executable in the fallback run', async () => {
+    const sandbox = await createSandbox({})
+    const rig = rejectingRig(1)
+    const client = codex({
+      executable: 'system',
+      findCli: (name) => `/usr/local/bin/${name}`,
+      tmpDir: sandbox.path,
+      createCodex: rig.createCodex,
+    })
+
+    await client.reason('prompt')
+
+    expect(rig.options[1]?.codexPathOverride).toBe('/usr/local/bin/codex')
+  })
+
+  it('does not retry an error that is not about an unknown configuration field', async () => {
+    const sandbox = await createSandbox({})
+    const rig = rejectingRig(1, undefined, 'Codex Exec exited with code 1: 429')
+    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict.kind).toBe('violation')
+    expect(verdict.reason).toMatch(/exited with code 1: 429/)
+    expect(rig.options).toHaveLength(1)
+  })
+
+  it('blocks the action when the fallback run is rejected too, after exactly two attempts', async () => {
+    const sandbox = await createSandbox({})
+    const rig = rejectingRig(2)
+    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict.kind).toBe('violation')
+    expect(verdict.reason).toMatch(/unknown configuration field/)
+    expect(verdict.meta).toBeUndefined()
+    expect(rig.options).toHaveLength(2)
+  })
+
+  it('adds no fallback flag to a run that succeeds on the first try', async () => {
+    const sandbox = await createSandbox({})
+    const rig = rejectingRig(0, { input_tokens: 5 })
+    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict.meta).toEqual({ inputTokens: 5 })
   })
 
   it('lets a configured key win over the profile and keeps the other defaults', async () => {
@@ -287,6 +439,35 @@ describe('codex', () => {
     expect(used.content).toBe(INSTRUCTIONS_TEXT)
   })
 
+  it('uses a fresh private folder when the per-user folder belongs to another user', async () => {
+    const sandbox = await createSandbox({})
+    const other = uid() + 1
+    const theirs = join(sandbox.path, `probity-${other}`)
+    mkdirSync(theirs, { mode: 0o700 })
+    vi.spyOn(process, 'getuid').mockReturnValue(other)
+
+    const used = await runAndReadInstructions(sandbox.path)
+
+    expect(dirname(used.path)).not.toBe(theirs)
+    expect(dirname(used.path).startsWith(sandbox.path)).toBe(true)
+    expect(statSync(dirname(used.path)).mode & 0o777).toBe(0o700)
+    expect(readdirSync(theirs)).toEqual([])
+    expect(used.content).toBe(INSTRUCTIONS_TEXT)
+  })
+
+  it('uses a fresh private folder when a regular file sits at the per-user path', async () => {
+    const sandbox = await createSandbox({})
+    const file = join(sandbox.path, `probity-${uid()}`)
+    writeFileSync(file, 'not a folder', { mode: 0o700 })
+
+    const used = await runAndReadInstructions(sandbox.path)
+
+    expect(dirname(used.path)).not.toBe(file)
+    expect(statSync(dirname(used.path)).isDirectory()).toBe(true)
+    expect(readFileSync(file, 'utf8')).toBe('not a folder')
+    expect(used.content).toBe(INSTRUCTIONS_TEXT)
+  })
+
   it("blocks the action when the 'system' executable has no installed CLI", async () => {
     const created: unknown[] = []
     const client = codex({
@@ -375,6 +556,47 @@ function captureCreated() {
     createCodex: (opts: CreatedOptions) => {
       options.push(opts)
       return fakeCodex({})
+    },
+  }
+}
+
+const UNKNOWN_FIELD =
+  'Codex Exec exited with code 1: Error: unknown configuration field `features.x` for -c/--config. Use a dedicated flag or set the key in config.toml.'
+
+/**
+ * A createCodex whose first `rejections` runs throw `message` (the
+ * unknown-field error by default) and whose later runs succeed.
+ */
+function rejectingRig(
+  rejections: number,
+  usage?: { input_tokens?: number; output_tokens?: number },
+  message = UNKNOWN_FIELD,
+) {
+  const options: CreatedOptions[] = []
+  const threadOptions: (ThreadOptions | undefined)[] = []
+  const inputs: string[] = []
+  let runs = 0
+  return {
+    options,
+    threadOptions,
+    inputs,
+    createCodex: (opts: CreatedOptions) => {
+      options.push(opts)
+      return {
+        startThread(thread?: ThreadOptions) {
+          threadOptions.push(thread)
+          return {
+            run: (input: string) => {
+              inputs.push(input)
+              if (runs++ < rejections) return Promise.reject(new Error(message))
+              return Promise.resolve({
+                finalResponse: '{"kind":"pass","reason":""}',
+                ...(usage ? { usage } : {}),
+              })
+            },
+          }
+        },
+      }
     },
   }
 }
