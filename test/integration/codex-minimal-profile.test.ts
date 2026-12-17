@@ -13,23 +13,35 @@ import { createSandbox } from '../helpers/sandbox.js'
  * the copy under `node_modules/.bin` that npm puts first on PATH, and is
  * skipped when none is installed. The bundled CLI's `prompt-input` does
  * not list its base instructions, so it cannot show the difference.
+ *
+ * Both runs use an empty `CODEX_HOME`, so the user's own Codex config
+ * (skills, plugins, profiles) cannot change what the comparison sees,
+ * and the test skips itself when the plain output does not list
+ * "You are Codex" (older CLIs leave the base instructions out).
  */
 const codexPath = findInstalledCodex()
 
 describe.skipIf(codexPath === undefined)(
   'codex minimal profile (integration)',
   () => {
-    it('drops Codex base instructions, AGENTS.md and multi-agent text from the prompt', async () => {
+    it('drops Codex base instructions, AGENTS.md, multi-agent text and the shell tool from the prompt', async (context) => {
       const sandbox = await createSandbox({
-        'AGENTS.md':
-          '# Project rules\nFIXTURE-AGENTS-MARKER: always be polite.\n',
+        project: {
+          'AGENTS.md':
+            '# Project rules\nFIXTURE-AGENTS-MARKER: always be polite.\n',
+        },
+        'codex-home': {},
       })
+      const cwd = sandbox.getPath('project')
+      const env = { ...process.env, CODEX_HOME: sandbox.getPath('codex-home') }
 
-      const plain = promptInput(sandbox.path, [])
-      const slim = promptInput(
-        sandbox.path,
-        flattenConfig(codexMinimalProfile()),
-      )
+      const plain = promptInput(cwd, env, [])
+      if (!plain.includes('You are Codex')) {
+        context.skip(
+          'this Codex CLI does not list its base instructions in prompt-input',
+        )
+      }
+      const slim = promptInput(cwd, env, flattenConfig(codexMinimalProfile()))
 
       // the fixture and the check mean something only if the plain run shows them
       expect(plain).toContain('You are Codex')
@@ -41,6 +53,10 @@ describe.skipIf(codexPath === undefined)(
       expect(slim).not.toContain('FIXTURE-AGENTS-MARKER')
       expect(slim).not.toContain('<multi_agent_role>')
       expect(slim).toContain('You judge one pending code change')
+      // the shell and image tools are in the plain input if this CLI lists tool declarations at all
+      for (const tool of ['write_stdin', 'view_image']) {
+        if (plain.includes(tool)) expect(slim).not.toContain(tool)
+      }
       expect(slim.length).toBeLessThan(plain.length / 2)
     })
   },
@@ -57,11 +73,21 @@ function findInstalledCodex(): string | undefined {
   }
 }
 
-function promptInput(cwd: string, flags: string[]): string {
+function promptInput(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  flags: string[],
+): string {
   return execFileSync(
     codexPath ?? 'codex',
     ['debug', 'prompt-input', ...flags, 'x'],
-    { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+    {
+      cwd,
+      env,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
   )
 }
 
