@@ -185,15 +185,29 @@ export function codex(deps: CodexDeps & CodexOptions = {}): Agent {
   }
 }
 
+function minimalProfile(tmpDir: string): CodexConfig {
+  return {
+    ...MINIMAL_PROFILE,
+    model_instructions_file: materializeInstructions(tmpDir),
+  }
+}
+
+/**
+ * The Codex config the validator runs with when `config` is not set:
+ * `MINIMAL_PROFILE` plus `model_instructions_file`, with the file
+ * written. For a consumer that wants to check the profile against its
+ * own Codex setup.
+ */
+export function codexMinimalProfile(): Record<string, unknown> {
+  return minimalProfile(tmpdir())
+}
+
 async function createInstance(
   deps: CodexDeps & CodexOptions,
 ): Promise<CodexLike> {
   const executable = resolveExecutable('codex', deps)
   const config = mergeConfig(
-    {
-      ...MINIMAL_PROFILE,
-      model_instructions_file: materializeInstructions(deps.tmpDir ?? tmpdir()),
-    },
+    minimalProfile(deps.tmpDir ?? tmpdir()),
     deps.config ?? {},
   )
   const options =
