@@ -8,6 +8,8 @@ npm install -D @nizos/probity
 
 For non-Node projects (C++, PHP, Python, etc.), install globally with `npm install -g @nizos/probity` instead.
 
+AI-validated rules run on the `claude` or `codex` CLI you already have installed; Probity does not install one. To use a copy in the project instead, see [Which CLI the validator runs on](configuration.md#which-cli-the-validator-runs-on). GitHub Copilot needs one more package, listed in its section.
+
 ## Claude Code
 
 ### Recommended: install via plugin
@@ -74,6 +76,12 @@ Codex's matcher is a regex. `^(Bash|apply_patch|Edit|Write)$` covers shell comma
 Further reading: [Codex's hooks documentation](https://developers.openai.com/codex/hooks).
 
 ## GitHub Copilot CLI
+
+AI-validated rules such as `enforceTdd()` need the Copilot SDK, which Probity does not install by itself. Pattern-based rules work without it.
+
+```
+npm install -D @github/copilot-sdk
+```
 
 GitHub Copilot CLI reads hooks from `.github/hooks/probity.json` in your project root. The cloud agent also reads it from your repo's default branch.
 

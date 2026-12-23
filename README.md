@@ -31,7 +31,7 @@ minimum code to pass it.
 
 The agent corrects course and continues.
 
-Rules can be deterministic, matching commands or file content by string or regex, or AI-validated using official SDKs. Both kinds can read recent session activity, so actions are judged in context.
+Rules can be deterministic, matching commands or file content by string or regex, or AI-validated using your agent's own CLI. Both kinds can read recent session activity, so actions are judged in context.
 
 ## Quick start
 
@@ -73,7 +73,7 @@ Probity currently works with Claude Code, Codex, and GitHub Copilot CLI, with mo
 Probity reads each agent's session transcript directly, so there are no per-framework reporters to install. It works with any language and test runner that your agent can work with.
 
 **Does Probity need its own API key or subscription?**
-No. AI-validated rules use each vendor's official SDK and reuse whatever authentication your agent already has, so Probity doesn't require its own access or billing.
+No. AI-validated rules run on the `claude` or `codex` CLI you already have installed and reuse its login, so Probity doesn't require its own access or billing. GitHub Copilot needs [one extra package](docs/setup.md#github-copilot-cli).
 
 **Does this cost extra tokens?**
 AI-validated rules add a turn each time they check an action, so yes, some. Working in small TDD steps adds turns of its own, with or without Probity. Pattern-based rules add none.
