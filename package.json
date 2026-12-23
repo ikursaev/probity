@@ -76,6 +76,7 @@
     "@ast-grep/lang-ruby": "^0.0.7",
     "@commitlint/cli": "^20.5.0",
     "@commitlint/config-conventional": "^20.5.0",
+    "@github/copilot-sdk": "1.0.5",
     "@nizos/probity": "1.10.1",
     "@types/node": "^25.6.0",
     "@types/picomatch": "^4.0.3",
@@ -93,7 +94,8 @@
     "@ast-grep/lang-csharp": "*",
     "@ast-grep/lang-php": "*",
     "@ast-grep/lang-python": "*",
-    "@ast-grep/lang-ruby": "*"
+    "@ast-grep/lang-ruby": "*",
+    "@github/copilot-sdk": "^1.0.5"
   },
   "peerDependenciesMeta": {
     "@ast-grep/lang-csharp": {
@@ -107,16 +109,16 @@
     },
     "@ast-grep/lang-ruby": {
       "optional": true
+    },
+    "@github/copilot-sdk": {
+      "optional": true
     }
   },
   "overrides": {
     "minimatch": "^11.0.1"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.204",
     "@ast-grep/napi": "^0.42.1",
-    "@github/copilot-sdk": "1.0.5",
-    "@openai/codex-sdk": "0.154.0",
     "jiti": "^2.6.1",
     "picomatch": "^4.0.4",
     "zod": "^4.6.6"

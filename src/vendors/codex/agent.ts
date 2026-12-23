@@ -10,29 +10,20 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import type { ModelReasoningEffort, ThreadOptions } from '@openai/codex-sdk'
-
 import type { Agent } from '../../types.js'
-import { type FindCli, resolveExecutable } from '../find-system-cli.js'
+import { type FindCli, findCli } from '../find-cli.js'
+import { type CliResult, type RunCli, runCli } from '../run-cli.js'
 import { toVerdict } from '../to-verdict.js'
 
-type CodexLike = {
-  startThread(options?: ThreadOptions): {
-    run(input: string): Promise<{
-      finalResponse: string
-      usage?: CodexUsage | null
-    }>
-  }
-}
-
 /**
- * How the Codex validator runs. With nothing set it runs on the CLI
- * the Codex SDK bundles.
+ * How the Codex validator runs. With nothing set it runs on the `codex`
+ * CLI installed on the machine.
  *
- * - `executable` — the `codex` CLI to run instead of the bundled one:
- *   a path, or `'system'` for the one installed on PATH (a copy in the
- *   project's `node_modules` does not count). A missing system CLI
- *   blocks the action rather than falling back to the bundled one.
+ * - `executable` — which `codex` CLI to run: `'system'` for the one
+ *   installed on PATH, `'project'` for a copy in the project's
+ *   `node_modules`, or a path. Left out, it is the installed one, or
+ *   the project's copy when none is installed. With no CLI to run, the
+ *   action is blocked.
  * - `model` — the model to ask, as `codex --model` takes it. Left out,
  *   it is the CLI's configured default.
  * - `reasoningEffort` — the reasoning effort, as the CLI's
@@ -42,10 +33,9 @@ type CodexLike = {
  *   action, and the Claude Code validator runs with thinking off for
  *   the same latency reason. Not `'minimal'`: newer models such as
  *   gpt-6.1-sol reject it, and a rejected request blocks the action.
- * - `config` — Codex config overrides, a nested object the SDK flattens
- *   into `--config key=value` flags. Left out, the validator runs a
- *   minimal profile (`MINIMAL_PROFILE` plus the instructions file):
- *   Codex's base instructions, the project's AGENTS.md and developer
+ * - `config` — Codex config overrides, a nested object flattened into
+ *   `--config key=value` flags. Left out, the validator runs a minimal
+ *   profile (`MINIMAL_PROFILE` plus the instructions file): Codex's base instructions, the project's AGENTS.md and developer
  *   text, the multi-agent, environment, permissions and collaboration
  *   messages, the apps listing and the skills block are left out of the
  *   prompt, because a validator run answers one short question and none
@@ -59,17 +49,21 @@ type CodexLike = {
 export type CodexOptions = {
   executable?: string
   model?: string
-  reasoningEffort?: ModelReasoningEffort
+  reasoningEffort?:
+    | 'minimal'
+    | 'low'
+    | 'medium'
+    | 'high'
+    | 'xhigh'
+    | 'max'
+    | 'ultra'
+    | 'persistent'
   config?: CodexConfig
 }
 
 type CodexDeps = {
-  codex?: CodexLike
   findCli?: FindCli
-  createCodex?: (options: {
-    codexPathOverride?: string
-    config?: CodexConfig
-  }) => CodexLike
+  runCli?: RunCli
   tmpDir?: string
 }
 
@@ -169,57 +163,66 @@ function holdsInstructions(file: string): boolean {
 }
 
 export function codex(deps: CodexDeps & CodexOptions = {}): Agent {
-  const threadOptions: ThreadOptions = {
-    skipGitRepoCheck: true,
-    sandboxMode: 'read-only',
-    approvalPolicy: 'never',
-    networkAccessEnabled: false,
-    webSearchEnabled: false,
-    ...(deps.model === undefined ? {} : { model: deps.model }),
-    modelReasoningEffort: deps.reasoningEffort ?? 'low',
-  }
+  const find = deps.findCli ?? findCli
+  const run = deps.runCli ?? runCli
   return {
     reason: (prompt) =>
       toVerdict(async () => {
-        const first = await attempt(deps, true, threadOptions, prompt)
-        if (first.ok) return first.result
-        if (!isUnknownField(first.error)) throw first.error
-        const second = await attempt(deps, false, threadOptions, prompt)
-        if (!second.ok) throw second.error
+        const executable = find('codex', deps.executable)
+        const ask = (config: CodexConfig) =>
+          run({ executable, args: cliArgs(deps, config), input: prompt })
+        const own = deps.config ?? {}
+        const profile = minimalProfile(deps.tmpDir ?? tmpdir())
+
+        const first = await ask(mergeConfig(profile, own))
+        if (!rejectsConfigKey(first)) return readResponse(first)
+        const second = readResponse(await ask(own))
         return {
-          text: second.result.text,
-          meta: { ...second.result.meta, minimalProfileRejected: true },
+          text: second.text,
+          meta: { ...second.meta, minimalProfileRejected: true },
         }
       }),
   }
 }
 
-type Attempt =
-  | { ok: true; result: { text: string; meta?: CodexMeta } }
-  | { ok: false; error: unknown }
-
 /**
- * One validator run, with or without the minimal profile. The thread
- * options (sandbox, approval, network, web search) are the same either
- * way: they never come from the config.
+ * The limits on the run (sandbox, approval, network, web search) come
+ * after `config`: Codex takes the last value of a repeated key, so a
+ * config cannot loosen them.
  */
-async function attempt(
-  deps: CodexDeps & CodexOptions,
-  minimal: boolean,
-  threadOptions: ThreadOptions,
-  prompt: string,
-): Promise<Attempt> {
-  try {
-    const instance = deps.codex ?? (await createInstance(deps, minimal))
-    const turn = await instance.startThread(threadOptions).run(prompt)
-    const meta = buildMeta(turn.usage)
-    const result = meta
-      ? { text: turn.finalResponse, meta }
-      : { text: turn.finalResponse }
-    return { ok: true, result }
-  } catch (error) {
-    return { ok: false, error }
-  }
+function cliArgs(options: CodexOptions, config: CodexConfig): string[] {
+  const effort = options.reasoningEffort ?? 'low'
+  return [
+    ...['exec', '--json'],
+    ...flattenConfig(config).flatMap((pair) => ['--config', pair]),
+    ...(options.model === undefined ? [] : ['--model', options.model]),
+    ...['--sandbox', 'read-only'],
+    '--skip-git-repo-check',
+    ...['--config', `model_reasoning_effort=${toToml(effort)}`],
+    ...['--config', 'sandbox_workspace_write.network_access=false'],
+    ...['--config', 'web_search="disabled"'],
+    ...['--config', 'approval_policy="never"'],
+  ]
+}
+
+/** `{ a: { b: 1 } }` becomes `a.b=1`, the form `--config` takes. */
+function flattenConfig(config: CodexConfig, prefix = ''): string[] {
+  return Object.entries(config).flatMap(([key, value]) => {
+    const path = prefix + key
+    return isConfigObject(value) && Object.keys(value).length > 0
+      ? flattenConfig(value, `${path}.`)
+      : [`${path}=${toToml(value)}`]
+  })
+}
+
+function toToml(value: CodexConfigValue): string {
+  if (Array.isArray(value)) return `[${value.map(toToml).join(', ')}]`
+  if (!isConfigObject(value)) return JSON.stringify(value)
+  const pairs = Object.entries(value).map(([key, item]) => {
+    const name = /^[\w-]+$/.test(key) ? key : JSON.stringify(key)
+    return `${name} = ${toToml(item)}`
+  })
+  return `{${pairs.join(', ')}}`
 }
 
 /**
@@ -227,9 +230,50 @@ async function attempt(
  * any model call ("unknown configuration field ..."). That is the only
  * error the validator answers by running once more without the profile.
  */
-function isUnknownField(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  return message.includes('unknown configuration field')
+function rejectsConfigKey(cli: CliResult): boolean {
+  return (
+    cli.exit !== undefined && cli.stderr.includes('unknown configuration field')
+  )
+}
+
+type CodexEvent = {
+  type?: unknown
+  item?: { type?: unknown; text?: unknown }
+  usage?: CodexUsage | null
+  error?: { message?: unknown }
+}
+
+function readResponse(cli: CliResult): { text: string; meta?: CodexMeta } {
+  const events = parseEvents(cli.stdout)
+  const failed = events.find((event) => event.type === 'turn.failed')
+  if (failed) {
+    throw new Error(`the codex CLI failed: ${String(failed.error?.message)}`)
+  }
+  if (cli.exit) {
+    throw new Error(`the codex CLI exited with ${cli.exit}: ${cli.stderr}`)
+  }
+  const messages = events.filter(
+    (event) =>
+      event.type === 'item.completed' && event.item?.type === 'agent_message',
+  )
+  const text = messages.at(-1)?.item?.text
+  if (typeof text !== 'string') {
+    throw new Error(`the codex CLI printed no response: ${cli.stderr}`)
+  }
+  const turn = events.find((event) => event.type === 'turn.completed')
+  const meta = buildMeta(turn?.usage)
+  return meta ? { text, meta } : { text }
+}
+
+function parseEvents(stdout: string): CodexEvent[] {
+  return stdout.split('\n').flatMap((line) => {
+    try {
+      const event: unknown = JSON.parse(line)
+      return typeof event === 'object' && event !== null ? [event] : []
+    } catch {
+      return []
+    }
+  })
 }
 
 function minimalProfile(tmpDir: string): CodexConfig {
@@ -248,23 +292,6 @@ function minimalProfile(tmpDir: string): CodexConfig {
  */
 export function codexMinimalProfile(): Record<string, unknown> {
   return minimalProfile(tmpdir())
-}
-
-async function createInstance(
-  deps: CodexDeps & CodexOptions,
-  minimal: boolean,
-): Promise<CodexLike> {
-  const executable = resolveExecutable('codex', deps)
-  const config = minimal
-    ? mergeConfig(minimalProfile(deps.tmpDir ?? tmpdir()), deps.config ?? {})
-    : deps.config
-  const options = {
-    ...(executable === undefined ? {} : { codexPathOverride: executable }),
-    ...(config === undefined ? {} : { config }),
-  }
-  if (deps.createCodex) return deps.createCodex(options)
-  const mod = await import('@openai/codex-sdk')
-  return new mod.Codex(options)
 }
 
 type CodexUsage = {

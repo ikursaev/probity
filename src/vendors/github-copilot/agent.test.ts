@@ -4,6 +4,35 @@ import { describe, it, expect } from 'vitest'
 import { githubCopilot } from './agent.js'
 
 describe('githubCopilot', () => {
+  it('blocks and says what to install when the optional Copilot SDK is missing', async () => {
+    const client = githubCopilot({
+      loadSdk: () =>
+        Promise.reject(
+          Object.assign(
+            new Error("Cannot find package '@github/copilot-sdk'"),
+            {
+              code: 'ERR_MODULE_NOT_FOUND',
+            },
+          ),
+        ),
+    })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict.kind).toBe('violation')
+    expect(verdict.reason).toMatch(/npm install -D @github\/copilot-sdk/)
+  })
+
+  it('passes on any other failure to load the Copilot SDK', async () => {
+    const client = githubCopilot({
+      loadSdk: () => Promise.reject(new Error('Unexpected token')),
+    })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict).toEqual({ kind: 'violation', reason: 'Unexpected token' })
+  })
+
   it('returns the verdict parsed from the assistant message content', async () => {
     const client = githubCopilot({
       client: fakeClient({

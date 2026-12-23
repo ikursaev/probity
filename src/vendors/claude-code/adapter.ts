@@ -1,4 +1,3 @@
-import type { PreToolUseHookSpecificOutput } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 
 import type { Action, Decision } from '../../types.js'
@@ -12,7 +11,11 @@ import { posixAbsolute } from '../posix-absolute.js'
  * adapter ever changes its output.
  */
 export type ResponseShape = {
-  hookSpecificOutput: PreToolUseHookSpecificOutput
+  hookSpecificOutput: {
+    hookEventName: 'PreToolUse'
+    permissionDecision: 'deny'
+    permissionDecisionReason: string
+  }
 }
 
 const bashSchema = z.object({

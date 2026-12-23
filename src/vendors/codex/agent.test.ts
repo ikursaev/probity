@@ -10,140 +10,149 @@ import {
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
-import type { ThreadOptions } from '@openai/codex-sdk'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 
 import { createSandbox } from '../../../test/helpers/sandbox.js'
-import { codex, codexMinimalProfile, type CodexConfig } from './agent.js'
+import type { CliCall, CliResult } from '../run-cli.js'
+import { codex, codexMinimalProfile } from './agent.js'
 
 describe('codex', () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
 
-  it('returns the verdict parsed from the thread final response', async () => {
+  it.each([
+    { kind: 'violation', reason: 'no test' },
+    { kind: 'pass', reason: 'looks fine' },
+  ])('returns the $kind verdict in the agent message', async (expected) => {
+    const cli = fakeCli([printed(JSON.stringify(expected))])
+
+    const verdict = await codex(cli.deps).reason('some prompt')
+
+    expect(verdict).toEqual(expected)
+  })
+
+  it('takes the last agent message as the response', async () => {
+    const cli = fakeCli([
+      {
+        stdout: jsonl(
+          { type: 'thread.started', thread_id: 't' },
+          agentMessage('Checking the change first.'),
+          { type: 'item.completed', item: { type: 'reasoning', text: 'x' } },
+          agentMessage('{"kind":"violation","reason":"no test"}'),
+        ),
+        stderr: '',
+      },
+    ])
+
+    const verdict = await codex(cli.deps).reason('prompt')
+
+    expect(verdict).toEqual({ kind: 'violation', reason: 'no test' })
+  })
+
+  it('sends the rule prompt verbatim on stdin to codex exec', async () => {
+    const cli = fakeCli()
+
+    await codex(cli.deps).reason('rule prompt text')
+
+    expect(cli.calls).toHaveLength(1)
+    expect(cli.calls[0]?.executable).toBe('/found/codex')
+    expect(cli.calls[0]?.input).toBe('rule prompt text')
+    expect(cli.calls[0]?.args.slice(0, 2)).toEqual(['exec', '--json'])
+  })
+
+  it('runs outside a git repository too', async () => {
+    const cli = fakeCli()
+
+    await codex(cli.deps).reason('prompt')
+
+    expect(cli.calls[0]?.args).toContain('--skip-git-repo-check')
+  })
+
+  it('cannot write, escalate, reach the network or search the web', async () => {
+    const cli = fakeCli()
+
+    await codex(cli.deps).reason('prompt')
+
+    expect(valueOf(cli.calls[0], '--sandbox')).toBe('read-only')
+    expect(configOf(cli.calls[0])).toMatchObject({
+      approval_policy: 'never',
+      'sandbox_workspace_write.network_access': false,
+      web_search: 'disabled',
+    })
+  })
+
+  it('keeps those limits when the config names the same keys', async () => {
+    const cli = fakeCli()
     const client = codex({
-      codex: fakeCodex({
-        finalResponse: '{"kind":"violation","reason":"no test"}',
-      }),
+      ...cli.deps,
+      config: { approval_policy: 'on-request', web_search: 'live' },
     })
 
-    const verdict = await client.reason('some prompt')
+    await client.reason('prompt')
 
-    expect(verdict).toMatchObject({ kind: 'violation', reason: 'no test' })
-  })
-
-  it('parses a distinct verdict from a different thread response', async () => {
-    const client = codex({
-      codex: fakeCodex({
-        finalResponse: '{"kind":"pass","reason":"looks fine"}',
-      }),
+    // Codex takes the last value of a repeated key, as `configOf` does
+    expect(configOf(cli.calls[0])).toMatchObject({
+      approval_policy: 'never',
+      web_search: 'disabled',
     })
-
-    const verdict = await client.reason('some prompt')
-
-    expect(verdict).toMatchObject({ kind: 'pass', reason: 'looks fine' })
   })
 
-  it('starts the thread with skipGitRepoCheck so the validator runs anywhere', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.skipGitRepoCheck).toBe(true)
-  })
-
-  it('uses read-only sandboxMode so the validator cannot write or run commands', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.sandboxMode).toBe('read-only')
-  })
-
-  it("uses approvalPolicy 'never' so the validator cannot escalate", async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.approvalPolicy).toBe('never')
-  })
-
-  it('disables network access so the validator cannot reach out', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.networkAccessEnabled).toBe(false)
-  })
-
-  it('disables web search so the validator stays self-contained', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.webSearchEnabled).toBe(false)
-  })
-
-  it('forwards the rule prompt verbatim to thread.run', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex })
-
-    await client.reason('rule prompt text')
-
-    expect(capture.lastRunInput).toBe('rule prompt text')
-  })
-
-  it('returns a fail-closed violation when the SDK run throws', async () => {
+  it('blocks when the CLI cannot be started', async () => {
     const client = codex({
-      codex: fakeCodex({
-        run: () => Promise.reject(new Error('codex CLI not found')),
-      }),
-    })
-
-    const verdict = await client.reason('prompt')
-
-    expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/codex CLI not found/)
-  })
-
-  it('attaches input/output token counts from the Codex turn to the verdict', async () => {
-    const client = codex({
-      codex: fakeCodex({
-        run: () =>
-          Promise.resolve({
-            finalResponse: '{"kind":"pass","reason":"ok"}',
-            usage: { input_tokens: 200, output_tokens: 40 },
-          }),
-      }),
+      findCli: () => '/found/codex',
+      runCli: () => Promise.reject(new Error('spawn /found/codex EACCES')),
     })
 
     const verdict = await client.reason('prompt')
 
-    expect(verdict.meta).toEqual({ inputTokens: 200, outputTokens: 40 })
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason: 'spawn /found/codex EACCES',
+    })
   })
 
-  it('attaches the cached input token count so a debug log shows cache hits', async () => {
-    const client = codex({
-      codex: fakeCodex({
-        run: () =>
-          Promise.resolve({
-            finalResponse: '{"kind":"pass","reason":"ok"}',
-            usage: {
-              input_tokens: 200,
-              cached_input_tokens: 150,
-              output_tokens: 40,
-            },
-          }),
-      }),
-    })
+  it('blocks with the message of a failed turn', async () => {
+    const cli = fakeCli([
+      {
+        stdout: jsonl({
+          type: 'turn.failed',
+          error: { message: 'usage limit reached' },
+        }),
+        stderr: 'noise',
+        exit: 'code 1',
+      },
+    ])
 
-    const verdict = await client.reason('prompt')
+    const verdict = await codex(cli.deps).reason('prompt')
+
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason: 'the codex CLI failed: usage limit reached',
+    })
+  })
+
+  it('blocks when the CLI exits cleanly without a response', async () => {
+    const cli = fakeCli([{ stdout: '', stderr: 'nothing to do' }])
+
+    const verdict = await codex(cli.deps).reason('prompt')
+
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason: 'the codex CLI printed no response: nothing to do',
+    })
+  })
+
+  it('attaches the token counts of the turn, cached input included', async () => {
+    const cli = fakeCli([
+      printed(PASS, {
+        input_tokens: 200,
+        cached_input_tokens: 150,
+        output_tokens: 40,
+      }),
+    ])
+
+    const verdict = await codex(cli.deps).reason('prompt')
 
     expect(verdict.meta).toEqual({
       inputTokens: 200,
@@ -152,39 +161,84 @@ describe('codex', () => {
     })
   })
 
-  it("starts the installed codex CLI for the 'system' executable with the minimal profile", async () => {
-    const sandbox = await createSandbox({})
-    const created = captureCreated()
+  it('looks up the CLI its `executable` option names', async () => {
+    const cli = fakeCli()
     const client = codex({
-      executable: 'system',
-      tmpDir: sandbox.path,
-      findCli: (name) => `/usr/local/bin/${name}`,
-      createCodex: created.createCodex,
+      ...cli.deps,
+      executable: 'project',
+      findCli: (name, executable) => `/${executable}/${name}`,
     })
 
     await client.reason('prompt')
 
-    expect(created.options).toHaveLength(1)
-    const { codexPathOverride, config } = created.options[0] ?? {}
-    const { model_instructions_file: file, ...rest } = config ?? {}
-    expect(codexPathOverride).toBe('/usr/local/bin/codex')
-    expect(file).toMatch(/codex-validator-[0-9a-f]{12}\.md$/)
-    expect(rest).toEqual({
+    expect(cli.calls[0]?.executable).toBe('/project/codex')
+  })
+
+  it('blocks the action when there is no codex CLI to run', async () => {
+    const cli = fakeCli()
+    const client = codex({
+      ...cli.deps,
+      findCli: () => {
+        throw new Error('no `codex` CLI found')
+      },
+    })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason: 'no `codex` CLI found',
+    })
+    expect(cli.calls).toEqual([])
+  })
+
+  it('asks for the configured model at the configured reasoning effort', async () => {
+    const cli = fakeCli()
+    const client = codex({
+      ...cli.deps,
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'xhigh',
+    })
+
+    await client.reason('prompt')
+
+    expect(valueOf(cli.calls[0], '--model')).toBe('gpt-6.1-sol')
+    expect(configOf(cli.calls[0]).model_reasoning_effort).toBe('xhigh')
+  })
+
+  it("keeps the CLI's own model, at low reasoning effort, when none is configured", async () => {
+    const cli = fakeCli()
+
+    await codex(cli.deps).reason('prompt')
+
+    expect(cli.calls[0]?.args).not.toContain('--model')
+    expect(configOf(cli.calls[0]).model_reasoning_effort).toBe('low')
+  })
+
+  it('runs with the minimal profile', async () => {
+    const sandbox = await createSandbox({})
+    const cli = fakeCli()
+
+    await codex({ ...cli.deps, tmpDir: sandbox.path }).reason('prompt')
+
+    const config = configOf(cli.calls[0])
+    expect(config.model_instructions_file).toMatch(
+      /codex-validator-[0-9a-f]{12}\.md$/,
+    )
+    expect(config).toMatchObject({
       project_doc_max_bytes: 0,
       developer_instructions: '',
-      agents: { enabled: false },
+      'agents.enabled': false,
       include_environment_context: false,
       include_permissions_instructions: false,
       include_apps_instructions: false,
       include_collaboration_mode_instructions: false,
-      features: {
-        apps: false,
-        sleep_tool: false,
-        deferred_tool_world_state: false,
-        shell_tool: false,
-        view_image: false,
-      },
-      skills: { include_instructions: false },
+      'features.apps': false,
+      'features.sleep_tool': false,
+      'features.deferred_tool_world_state': false,
+      'features.shell_tool': false,
+      'features.view_image': false,
+      'skills.include_instructions': false,
     })
   })
 
@@ -200,171 +254,124 @@ describe('codex', () => {
     expect(second.features).not.toHaveProperty('added')
   })
 
-  it('does not hand the default profile objects to the Codex instance', async () => {
-    const sandbox = await createSandbox({})
-    const created = captureCreated()
-    const client = codex({
-      tmpDir: sandbox.path,
-      createCodex: created.createCodex,
-    })
-    await client.reason('prompt')
-    const features = created.options[0]?.config?.features as Record<
-      string,
-      unknown
-    >
-    features.apps = true
-
-    const again = captureCreated()
-    await codex({
-      tmpDir: sandbox.path,
-      createCodex: again.createCodex,
-    }).reason('prompt')
-
-    expect(again.options[0]?.config?.features).toMatchObject({ apps: false })
-  })
-
-  it('runs again without the minimal profile when Codex rejects a profile key, and says so in meta', async () => {
-    const sandbox = await createSandbox({})
-    const rig = rejectingRig(1)
-    const client = codex({
-      tmpDir: sandbox.path,
-      createCodex: rig.createCodex,
-      model: 'gpt-6.1-sol',
-      reasoningEffort: 'high',
-    })
-
-    const verdict = await client.reason('rule prompt')
-
-    expect(verdict).toMatchObject({ kind: 'pass' })
-    expect(verdict.meta).toEqual({ minimalProfileRejected: true })
-    expect(rig.options).toHaveLength(2)
-    expect(rig.options[0]?.config).toHaveProperty('project_doc_max_bytes', 0)
-    expect(rig.options[1]).not.toHaveProperty('config')
-    expect(rig.threadOptions).toHaveLength(2)
-    expect(rig.threadOptions[1]).toEqual(rig.threadOptions[0])
-    expect(rig.threadOptions[1]).toMatchObject({
-      sandboxMode: 'read-only',
-      approvalPolicy: 'never',
-      networkAccessEnabled: false,
-      webSearchEnabled: false,
-      model: 'gpt-6.1-sol',
-      modelReasoningEffort: 'high',
-    })
-    expect(rig.inputs).toEqual(['rule prompt', 'rule prompt'])
-  })
-
-  it('keeps the usage counts next to the fallback flag', async () => {
-    const sandbox = await createSandbox({})
-    const rig = rejectingRig(1, { input_tokens: 90, output_tokens: 7 })
-    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
-
-    const verdict = await client.reason('prompt')
-
-    expect(verdict.meta).toEqual({
-      inputTokens: 90,
-      outputTokens: 7,
-      minimalProfileRejected: true,
-    })
-  })
-
-  it("keeps the user's config in the fallback run", async () => {
-    const sandbox = await createSandbox({})
-    const rig = rejectingRig(1)
-    const client = codex({
-      tmpDir: sandbox.path,
-      createCodex: rig.createCodex,
-      config: { agents: { enabled: true }, other: 'x' },
-    })
-
-    await client.reason('prompt')
-
-    expect(rig.options[1]?.config).toEqual({
-      agents: { enabled: true },
-      other: 'x',
-    })
-  })
-
-  it('keeps the executable in the fallback run', async () => {
-    const sandbox = await createSandbox({})
-    const rig = rejectingRig(1)
-    const client = codex({
-      executable: 'system',
-      findCli: (name) => `/usr/local/bin/${name}`,
-      tmpDir: sandbox.path,
-      createCodex: rig.createCodex,
-    })
-
-    await client.reason('prompt')
-
-    expect(rig.options[1]?.codexPathOverride).toBe('/usr/local/bin/codex')
-  })
-
-  it('does not retry an error that is not about an unknown configuration field', async () => {
-    const sandbox = await createSandbox({})
-    const rig = rejectingRig(1, undefined, 'Codex Exec exited with code 1: 429')
-    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
-
-    const verdict = await client.reason('prompt')
-
-    expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/exited with code 1: 429/)
-    expect(rig.options).toHaveLength(1)
-  })
-
-  it('blocks the action when the fallback run is rejected too, after exactly two attempts', async () => {
-    const sandbox = await createSandbox({})
-    const rig = rejectingRig(2)
-    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
-
-    const verdict = await client.reason('prompt')
-
-    expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/unknown configuration field/)
-    expect(verdict.meta).toBeUndefined()
-    expect(rig.options).toHaveLength(2)
-  })
-
-  it('adds no fallback flag to a run that succeeds on the first try', async () => {
-    const sandbox = await createSandbox({})
-    const rig = rejectingRig(0, { input_tokens: 5 })
-    const client = codex({ tmpDir: sandbox.path, createCodex: rig.createCodex })
-
-    const verdict = await client.reason('prompt')
-
-    expect(verdict.meta).toEqual({ inputTokens: 5 })
-  })
-
   it('lets a configured key win over the profile and keeps the other defaults', async () => {
-    const sandbox = await createSandbox({})
-    const created = captureCreated()
+    const cli = fakeCli()
     const client = codex({
-      tmpDir: sandbox.path,
-      createCodex: created.createCodex,
-      config: { agents: { enabled: true } },
+      ...cli.deps,
+      config: { agents: { enabled: true }, features: { other: true } },
     })
 
     await client.reason('prompt')
 
-    expect(created.options[0]?.config).toMatchObject({
-      agents: { enabled: true },
+    expect(configOf(cli.calls[0])).toMatchObject({
+      'agents.enabled': true,
+      'features.other': true,
+      'features.apps': false,
       project_doc_max_bytes: 0,
-      include_environment_context: false,
     })
   })
 
-  it('merges a configured nested key next to the profile defaults', async () => {
-    const sandbox = await createSandbox({})
-    const created = captureCreated()
+  it('writes config values as TOML', async () => {
+    const cli = fakeCli()
     const client = codex({
-      tmpDir: sandbox.path,
-      createCodex: created.createCodex,
-      config: { features: { other: true } },
+      ...cli.deps,
+      config: {
+        text: 'say "hi"',
+        list: ['a', 2, true],
+        tables: [{ name: 'x', 'dotted.key': 1 }],
+        empty: {},
+      },
     })
 
     await client.reason('prompt')
 
-    expect(created.options[0]?.config).toMatchObject({
-      features: { apps: false, other: true },
+    expect(cli.calls[0]?.args).toEqual(
+      expect.arrayContaining([
+        'text="say \\"hi\\""',
+        'list=["a", 2, true]',
+        'tables=[{name = "x", "dotted.key" = 1}]',
+        'empty={}',
+      ]),
+    )
+  })
+
+  describe('when Codex rejects a profile key', () => {
+    it('runs once more without the minimal profile, and says so in meta', async () => {
+      const cli = fakeCli([
+        REJECTED,
+        printed(PASS, { input_tokens: 90, output_tokens: 7 }),
+      ])
+      const client = codex({
+        ...cli.deps,
+        model: 'gpt-6.1-sol',
+        reasoningEffort: 'high',
+      })
+
+      const verdict = await client.reason('rule prompt')
+
+      expect(verdict.kind).toBe('pass')
+      expect(verdict.meta).toEqual({
+        inputTokens: 90,
+        outputTokens: 7,
+        minimalProfileRejected: true,
+      })
+      expect(cli.calls).toHaveLength(2)
+      expect(configOf(cli.calls[0])).toHaveProperty('project_doc_max_bytes', 0)
+      expect(cli.calls[1]).toEqual({
+        executable: '/found/codex',
+        input: 'rule prompt',
+        args: [
+          'exec',
+          '--json',
+          ...['--model', 'gpt-6.1-sol'],
+          ...['--sandbox', 'read-only'],
+          '--skip-git-repo-check',
+          ...['--config', 'model_reasoning_effort="high"'],
+          ...['--config', 'sandbox_workspace_write.network_access=false'],
+          ...['--config', 'web_search="disabled"'],
+          ...['--config', 'approval_policy="never"'],
+        ],
+      })
+    })
+
+    it("keeps the user's config in the second run", async () => {
+      const cli = fakeCli([REJECTED, printed(PASS)])
+      const client = codex({
+        ...cli.deps,
+        config: { agents: { enabled: true }, other: 'x' },
+      })
+
+      await client.reason('prompt')
+
+      const config = configOf(cli.calls[1])
+      expect(config).toMatchObject({ 'agents.enabled': true, other: 'x' })
+      expect(config).not.toHaveProperty('project_doc_max_bytes')
+    })
+
+    it('blocks the action when the second run is rejected too', async () => {
+      const cli = fakeCli([REJECTED, REJECTED, printed(PASS)])
+
+      const verdict = await codex(cli.deps).reason('prompt')
+
+      expect(verdict.kind).toBe('violation')
+      expect(verdict.reason).toMatch(/code 1.*unknown configuration field/)
+      expect(verdict.meta).toBeUndefined()
+      expect(cli.calls).toHaveLength(2)
+    })
+
+    it('does not run again for any other error', async () => {
+      const cli = fakeCli([
+        { stdout: '', stderr: '429', exit: 'code 1' },
+        printed(PASS),
+      ])
+
+      const verdict = await codex(cli.deps).reason('prompt')
+
+      expect(verdict).toEqual({
+        kind: 'violation',
+        reason: 'the codex CLI exited with code 1: 429',
+      })
+      expect(cli.calls).toHaveLength(1)
     })
   })
 
@@ -467,54 +474,16 @@ describe('codex', () => {
     expect(readFileSync(file, 'utf8')).toBe('not a folder')
     expect(used.content).toBe(INSTRUCTIONS_TEXT)
   })
-
-  it("blocks the action when the 'system' executable has no installed CLI", async () => {
-    const created: unknown[] = []
-    const client = codex({
-      executable: 'system',
-      findCli: () => {
-        throw new Error('no system `codex` CLI on PATH')
-      },
-      createCodex: (options) => {
-        created.push(options)
-        return fakeCodex({})
-      },
-    })
-
-    const verdict = await client.reason('prompt')
-
-    expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/no system `codex` CLI on PATH/)
-    expect(created).toEqual([])
-  })
-
-  it('starts the thread on the configured model', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex, model: 'gpt-6.1-sol' })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.model).toBe('gpt-6.1-sol')
-  })
-
-  it('starts the thread at the configured reasoning effort', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex, reasoningEffort: 'xhigh' })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.modelReasoningEffort).toBe('xhigh')
-  })
-
-  it('starts the thread at low reasoning effort when none is configured', async () => {
-    const capture = captureCodex()
-    const client = codex({ codex: capture.codex })
-
-    await client.reason('prompt')
-
-    expect(capture.lastThreadOptions?.modelReasoningEffort).toBe('low')
-  })
 })
+
+const PASS = '{"kind":"pass","reason":""}'
+
+const REJECTED: CliResult = {
+  stdout: '',
+  stderr:
+    'Error: unknown configuration field `features.x` for -c/--config. Use a dedicated flag or set the key in config.toml.',
+  exit: 'code 1',
+}
 
 const INSTRUCTIONS_TEXT =
   'You judge one pending code change against the rules in the user message. Reply only in the response format that message specifies.'
@@ -525,8 +494,7 @@ function uid(): number {
 
 /**
  * Runs one validator call and reads the instructions file the way Codex
- * would: at the moment the instance is created, from the path the
- * config names.
+ * would: while the CLI runs, from the path the config names.
  */
 async function runAndReadInstructions(
   tmpDir: string,
@@ -534,126 +502,71 @@ async function runAndReadInstructions(
   let seen: { path: string; content: string } | undefined
   const client = codex({
     tmpDir,
-    createCodex: (options) => {
-      const path = options.config?.model_instructions_file
+    findCli: () => '/found/codex',
+    runCli: (call) => {
+      const path = configOf(call).model_instructions_file
       if (typeof path !== 'string')
         throw new Error('no model_instructions_file')
       seen = { path, content: readFileSync(path, 'utf8') }
-      return fakeCodex({})
+      return Promise.resolve(printed(PASS))
     },
   })
   await client.reason('prompt')
-  if (!seen) throw new Error('createCodex was not called')
+  if (!seen) throw new Error('the CLI was not run')
   return seen
 }
 
-type CreatedOptions = { codexPathOverride?: string; config?: CodexConfig }
-
-function captureCreated() {
-  const options: CreatedOptions[] = []
+/** A codex CLI that answers each run with the next of `results`. */
+function fakeCli(results: readonly CliResult[] = [printed(PASS)]) {
+  const calls: CliCall[] = []
   return {
-    options,
-    createCodex: (opts: CreatedOptions) => {
-      options.push(opts)
-      return fakeCodex({})
+    calls,
+    deps: {
+      findCli: () => '/found/codex',
+      runCli: (call: CliCall) => {
+        const result = results[calls.length]
+        calls.push(call)
+        if (!result) throw new Error('unexpected extra run')
+        return Promise.resolve(result)
+      },
     },
   }
 }
 
-const UNKNOWN_FIELD =
-  'Codex Exec exited with code 1: Error: unknown configuration field `features.x` for -c/--config. Use a dedicated flag or set the key in config.toml.'
-
-/**
- * A createCodex whose first `rejections` runs throw `message` (the
- * unknown-field error by default) and whose later runs succeed.
- */
-function rejectingRig(
-  rejections: number,
-  usage?: { input_tokens?: number; output_tokens?: number },
-  message = UNKNOWN_FIELD,
-) {
-  const options: CreatedOptions[] = []
-  const threadOptions: (ThreadOptions | undefined)[] = []
-  const inputs: string[] = []
-  let runs = 0
+function printed(response: string, usage?: Record<string, number>): CliResult {
   return {
-    options,
-    threadOptions,
-    inputs,
-    createCodex: (opts: CreatedOptions) => {
-      options.push(opts)
-      return {
-        startThread(thread?: ThreadOptions) {
-          threadOptions.push(thread)
-          return {
-            run: (input: string) => {
-              inputs.push(input)
-              if (runs++ < rejections) return Promise.reject(new Error(message))
-              return Promise.resolve({
-                finalResponse: '{"kind":"pass","reason":""}',
-                ...(usage ? { usage } : {}),
-              })
-            },
-          }
-        },
-      }
-    },
+    stdout: jsonl(agentMessage(response), {
+      type: 'turn.completed',
+      ...(usage && { usage }),
+    }),
+    stderr: '',
   }
 }
 
-function captureCodex() {
-  const state: {
-    lastThreadOptions?: ThreadOptions | undefined
-    lastRunInput?: string | undefined
-  } = {}
-  const codex = {
-    startThread(opts?: ThreadOptions) {
-      state.lastThreadOptions = opts
-      return {
-        run: (input?: string) => {
-          state.lastRunInput = input
-          return Promise.resolve({
-            finalResponse: '{"kind":"pass","reason":""}',
-          })
-        },
-      }
-    },
-  }
-  return {
-    codex,
-    get lastThreadOptions() {
-      return state.lastThreadOptions
-    },
-    get lastRunInput() {
-      return state.lastRunInput
-    },
-  }
+function agentMessage(text: string) {
+  return { type: 'item.completed', item: { type: 'agent_message', text } }
 }
 
-function fakeCodex(
-  opts: {
-    run?: () => Promise<{
-      finalResponse: string
-      usage?: {
-        input_tokens?: number
-        cached_input_tokens?: number
-        output_tokens?: number
-      } | null
-    }>
-    finalResponse?: string
-  } = {},
-) {
-  return {
-    startThread() {
-      return {
-        run:
-          opts.run ??
-          (() =>
-            Promise.resolve({
-              finalResponse:
-                opts.finalResponse ?? '{"kind":"pass","reason":""}',
-            })),
-      }
-    },
-  }
+function jsonl(...events: readonly object[]): string {
+  return events.map((event) => JSON.stringify(event) + '\n').join('')
+}
+
+function valueOf(call: CliCall | undefined, flag: string): string | undefined {
+  const args = call?.args ?? []
+  const at = args.indexOf(flag)
+  return at === -1 ? undefined : args[at + 1]
+}
+
+/** The `--config key=value` flags by key; the last of a repeated key wins. */
+function configOf(call: CliCall | undefined): Record<string, unknown> {
+  const args = call?.args ?? []
+  return Object.fromEntries(
+    args.flatMap((flag, at): [string, unknown][] => {
+      const override = args[at + 1]
+      if (flag !== '--config' || override === undefined) return []
+      const equals = override.indexOf('=')
+      const value: unknown = JSON.parse(override.slice(equals + 1))
+      return [[override.slice(0, equals), value]]
+    }),
+  )
 }

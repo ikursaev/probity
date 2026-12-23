@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
 
 import { codexMinimalProfile } from '../../src/index.js'
-import { findSystemCli } from '../../src/vendors/find-system-cli.js'
+import { findCli } from '../../src/vendors/find-cli.js'
 import { createSandbox } from '../helpers/sandbox.js'
 
 /**
@@ -11,8 +11,8 @@ import { createSandbox } from '../helpers/sandbox.js'
  * of a session without calling a model, and checks what the validator's
  * minimal profile leaves out of it. It runs on the installed CLI, not
  * the copy under `node_modules/.bin` that npm puts first on PATH, and is
- * skipped when none is installed. The bundled CLI's `prompt-input` does
- * not list its base instructions, so it cannot show the difference.
+ * skipped when none is installed. An older CLI's `prompt-input` does not
+ * list its base instructions, so it cannot show the difference.
  *
  * Both runs use an empty `CODEX_HOME`, so the user's own Codex config
  * (skills, plugins, profiles) cannot change what the comparison sees,
@@ -64,10 +64,7 @@ describe.skipIf(codexPath === undefined)(
 
 function findInstalledCodex(): string | undefined {
   try {
-    return findSystemCli('codex', {
-      searchPath: process.env.PATH,
-      projectRoot: process.cwd(),
-    })
+    return findCli('codex', 'system')
   } catch {
     return undefined
   }
@@ -92,8 +89,8 @@ function promptInput(
 }
 
 /**
- * Flattens a nested config into `--config key=value` flags the way
- * `@openai/codex-sdk` does: dotted paths, TOML values.
+ * Flattens a nested config into `--config key=value` flags the way the
+ * Codex validator does: dotted paths, TOML values.
  */
 function flattenConfig(config: Record<string, unknown>, prefix = ''): string[] {
   return Object.entries(config).flatMap(([key, value]) => {

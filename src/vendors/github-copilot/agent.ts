@@ -28,6 +28,7 @@ export function githubCopilot(
   deps: {
     client?: CopilotClientLike
     onPermissionRequest?: PermissionHandler
+    loadSdk?: () => Promise<CopilotSdk>
   } = {},
 ): Agent {
   return {
@@ -66,6 +67,7 @@ function buildMeta(outputTokens: number | undefined): CopilotMeta | undefined {
 async function resolveClient(deps: {
   client?: CopilotClientLike
   onPermissionRequest?: PermissionHandler
+  loadSdk?: () => Promise<CopilotSdk>
 }): Promise<{
   client: CopilotClientLike
   onPermissionRequest?: PermissionHandler
@@ -78,9 +80,36 @@ async function resolveClient(deps: {
       }),
     }
   }
-  const mod = await import('@github/copilot-sdk')
+  const mod = await loadInstalledSdk(deps.loadSdk ?? importSdk)
   return {
     client: new mod.CopilotClient({}),
     onPermissionRequest: deps.onPermissionRequest ?? mod.approveAll,
+  }
+}
+
+type CopilotSdk = typeof import('@github/copilot-sdk')
+
+const importSdk = (): Promise<CopilotSdk> => import('@github/copilot-sdk')
+
+/**
+ * The SDK is an optional peer dependency: it brings its own copy of the
+ * Copilot CLI (about 280 MB), which only Copilot users need.
+ */
+async function loadInstalledSdk(
+  load: () => Promise<CopilotSdk>,
+): Promise<CopilotSdk> {
+  try {
+    return await load()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') {
+      throw error
+    }
+    throw new Error(
+      'the GitHub Copilot validator needs `@github/copilot-sdk`, which ' +
+        'Probity does not install by itself: run ' +
+        '`npm install -D @github/copilot-sdk` (with `-g` instead of `-D` ' +
+        'if Probity is installed globally)',
+      { cause: error },
+    )
   }
 }

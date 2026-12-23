@@ -1,28 +1,18 @@
-import type {
-  EffortLevel,
-  Options as ClaudeQueryOptions,
-} from '@anthropic-ai/claude-agent-sdk'
-
 import type { Agent } from '../../types.js'
-import { type FindCli, resolveExecutable } from '../find-system-cli.js'
+import { type FindCli, findCli } from '../find-cli.js'
+import { type CliResult, type RunCli, runCli } from '../run-cli.js'
 import { toVerdict } from '../to-verdict.js'
-
-type ClaudeMessage = { type: string; [k: string]: unknown }
-
-export type QueryFn = (args: {
-  prompt: string
-  options?: ClaudeQueryOptions
-}) => AsyncIterable<ClaudeMessage>
 
 /**
  * How the Claude Code validator runs. Every field is optional; with
- * none set the validator runs on the CLI the Agent SDK bundles, with
+ * none set it runs on the `claude` CLI installed on the machine, with
  * that CLI's default model.
  *
- * - `executable` — the `claude` CLI to run instead of the bundled
- *   one: a path, or `'system'` for the one installed on PATH (a copy
- *   in the project's `node_modules` does not count). A missing system
- *   CLI blocks the action rather than falling back to the bundled one.
+ * - `executable` — which `claude` CLI to run: `'system'` for the one
+ *   installed on PATH, `'project'` for a copy in the project's
+ *   `node_modules`, or a path. Left out, it is the installed one, or
+ *   the project's copy when none is installed. With no CLI to run, the
+ *   action is blocked.
  * - `model` — the model to ask, as the CLI's `--model` takes it (an
  *   alias such as `'opus'`, or a full model ID).
  * - `effort` — the effort level, as the CLI's `--effort` takes it.
@@ -35,90 +25,105 @@ export type QueryFn = (args: {
 export type ClaudeCodeOptions = {
   executable?: string
   model?: string
-  effort?: EffortLevel
+  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
   promptCaching?: boolean
 }
 
 type ClaudeCodeDeps = {
-  queryFn?: QueryFn
   findCli?: FindCli
-  env?: Record<string, string | undefined>
+  runCli?: RunCli
 }
 
 export function claudeCode(
   deps: ClaudeCodeDeps & ClaudeCodeOptions = {},
 ): Agent {
+  const find = deps.findCli ?? findCli
+  const run = deps.runCli ?? runCli
   return {
     reason: (prompt) =>
-      toVerdict(async () => {
-        const queryFn = deps.queryFn ?? (await loadDefaultQueryFn())
-        const executable = resolveExecutable('claude', deps)
-        return getResult(queryFn, prompt, deps, executable)
-      }),
+      toVerdict(async () =>
+        readResult(
+          await run({
+            executable: find('claude', deps.executable),
+            args: cliArgs(deps),
+            input: prompt,
+            ...(deps.promptCaching === false && {
+              env: { DISABLE_PROMPT_CACHING: '1' },
+            }),
+          }),
+        ),
+      ),
   }
 }
 
-async function loadDefaultQueryFn(): Promise<QueryFn> {
-  const mod = await import('@anthropic-ai/claude-agent-sdk')
-  return mod.query
+function cliArgs(options: ClaudeCodeOptions): string[] {
+  return [
+    ...['-p', '--output-format', 'json'],
+    ...['--max-turns', '1'],
+    ...['--thinking', 'disabled'],
+    // The CLI's own system prompt is about working in a session; the
+    // rule's prompt carries everything a verdict needs.
+    ...['--system-prompt', ''],
+    ...['--tools', ''],
+    ...['--permission-mode', 'dontAsk'],
+    '--setting-sources=',
+    // The CLI otherwise loads the logged-in account's claude.ai
+    // connectors even without tools; measured at about 17k input tokens
+    // per run, none of which a verdict uses.
+    '--strict-mcp-config',
+    '--no-session-persistence',
+    // Non-essential traffic includes a side Haiku call about as large
+    // as the prompt.
+    '--settings',
+    JSON.stringify({
+      autoMemoryEnabled: false,
+      env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
+    }),
+    ...(options.model === undefined ? [] : ['--model', options.model]),
+    ...(options.effort === undefined ? [] : ['--effort', options.effort]),
+  ]
 }
 
-async function getResult(
-  queryFn: QueryFn,
-  prompt: string,
-  options: ClaudeCodeDeps & ClaudeCodeOptions,
-  executable: string | undefined,
-): Promise<{ text: string; meta?: ClaudeCodeMeta }> {
-  for await (const message of queryFn({
-    prompt,
-    options: {
-      maxTurns: 1,
-      thinking: { type: 'disabled' },
-      permissionMode: 'dontAsk',
-      tools: [],
-      // Non-essential traffic includes a side Haiku call about as large
-      // as the prompt. Set through settings so that `env` stays unset
-      // unless prompt caching is off.
-      settings: {
-        autoMemoryEnabled: false,
-        env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
-      },
-      settingSources: [],
-      // The CLI otherwise loads the logged-in account's claude.ai
-      // connectors even with `tools: []`; measured at about 17k input
-      // tokens per run, none of which a verdict uses.
-      strictMcpConfig: true,
-      mcpServers: {},
-      persistSession: false,
-      ...(executable !== undefined && {
-        pathToClaudeCodeExecutable: executable,
-      }),
-      ...(options.model !== undefined && { model: options.model }),
-      ...(options.effort !== undefined && { effort: options.effort }),
-      // The SDK replaces the CLI's environment with `env`, so the
-      // caller's goes along: it carries the login the CLI runs on.
-      ...(options.promptCaching === false && {
-        env: {
-          ...(options.env ?? process.env),
-          DISABLE_PROMPT_CACHING: '1',
-        },
-      }),
-    },
-  })) {
-    if (message.type === 'result' && message.subtype === 'success') {
-      if (typeof message.result !== 'string') {
-        throw new Error(
-          `expected string result from validator, got ${typeof message.result}`,
-        )
-      }
-      const meta = extractMeta(message)
-      return meta ? { text: message.result, meta } : { text: message.result }
+type ResultMessage = {
+  subtype?: unknown
+  is_error?: unknown
+  result?: unknown
+  modelUsage?: unknown
+}
+
+function readResult(cli: CliResult): { text: string; meta?: ClaudeCodeMeta } {
+  const message = findResultMessage(cli.stdout)
+  if (!message) {
+    const how = cli.exit ? `exited with ${cli.exit}` : 'printed no result'
+    throw new Error(`the claude CLI ${how}: ${cli.stderr || cli.stdout}`)
+  }
+  if (message.is_error === true || message.subtype !== 'success') {
+    const detail =
+      typeof message.result === 'string'
+        ? message.result
+        : String(message.subtype)
+    throw new Error(`the claude CLI failed: ${detail}`)
+  }
+  if (typeof message.result !== 'string') {
+    throw new Error(
+      `expected string result from validator, got ${typeof message.result}`,
+    )
+  }
+  const meta = extractMeta(message)
+  return meta ? { text: message.result, meta } : { text: message.result }
+}
+
+/** Reads line by line, so a notice printed next to the result does no harm. */
+function findResultMessage(stdout: string): ResultMessage | undefined {
+  for (const line of stdout.split('\n')) {
+    try {
+      const message: unknown = JSON.parse(line)
+      if (isObject(message) && message.type === 'result') return message
+    } catch {
+      continue
     }
   }
-  throw new Error(
-    'no result message received: SDK query stream ended without a ' +
-      '{type:"result", subtype:"success"} message (typically an SDK/transport failure)',
-  )
+  return undefined
 }
 
 type ClaudeCodeMeta = {
@@ -138,7 +143,7 @@ type ModelUsageRow = {
  * alongside the verdict author, and nothing in it marks which is which,
  * so no single model is attributed.
  */
-function extractMeta(message: ClaudeMessage): ClaudeCodeMeta | undefined {
+function extractMeta(message: ResultMessage): ClaudeCodeMeta | undefined {
   if (!isObject(message.modelUsage)) return undefined
   const models = Object.entries(message.modelUsage).map(([model, usage]) =>
     usageRow(model, usage),

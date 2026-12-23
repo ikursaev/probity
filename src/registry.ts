@@ -19,7 +19,7 @@ import { readTranscript as readGithubCopilotChatTranscript } from './vendors/git
 /**
  * Each vendor entry bundles the vendor-specific pieces the engine
  * needs: the adapter (payload/response translation), the agent factory
- * (AI validator — sync, lazy SDK load), the transcript reader (session
+ * (AI validator — sync, starts nothing until asked), the transcript reader (session
  * log → RawSessionEvent[]), and an optional toCanonical that maps a
  * raw event to its canonical SessionEvent shape (vendors gain this as
  * their classifier ships).

@@ -2,13 +2,13 @@ import { readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import type { PreToolUseHookSpecificOutput } from '@anthropic-ai/claude-agent-sdk'
 import { describe, expect, test as baseTest } from 'vitest'
 
 import { makeSandboxDir } from '../../../test/helpers/sandbox.js'
 import type { Action } from '../../types.js'
 import { parseAs } from '../../utils/parse-as.js'
 import type { ParseActionResult } from '../adapter.js'
+import type { ResponseShape as DenyResponse } from '../claude-code/adapter.js'
 import { parseAction, sessionPath, toResponse } from './adapter.js'
 
 type Payload = {
@@ -20,10 +20,6 @@ type Payload = {
     newString?: string
     filePath?: string
   }
-}
-
-type DenyResponse = {
-  hookSpecificOutput: PreToolUseHookSpecificOutput
 }
 
 const it = baseTest

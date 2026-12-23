@@ -1,265 +1,225 @@
-import type { Options as ClaudeQueryOptions } from '@anthropic-ai/claude-agent-sdk'
 import { describe, it, expect } from 'vitest'
 
+import type { CliCall } from '../run-cli.js'
 import { claudeCode } from './agent.js'
 
 describe('claudeCode', () => {
-  it('returns the verdict parsed from the final result message', async () => {
-    const client = claudeCode({
-      queryFn: fakeQuery({ result: '{"kind":"violation","reason":"no test"}' }),
-    })
+  it.each([
+    { kind: 'violation', reason: 'no test' },
+    { kind: 'pass', reason: 'looks fine' },
+  ])('returns the $kind verdict in the CLI result', async (expected) => {
+    const client = claudeCode(fakeCli({ result: JSON.stringify(expected) }))
 
     const verdict = await client.reason('some prompt')
 
-    expect(verdict).toEqual({ kind: 'violation', reason: 'no test' })
+    expect(verdict).toEqual(expected)
   })
 
-  it('parses a distinct verdict from a different query result', async () => {
-    const client = claudeCode({
-      queryFn: fakeQuery({ result: '{"kind":"pass","reason":"looks fine"}' }),
-    })
+  it('sends the prompt on stdin to the claude CLI in print mode', async () => {
+    const cli = captureCli()
 
-    const verdict = await client.reason('some prompt')
+    await claudeCode(cli.deps).reason('the rule prompt')
 
-    expect(verdict).toEqual({ kind: 'pass', reason: 'looks fine' })
+    expect(cli.last.executable).toBe('/found/claude')
+    expect(cli.last.input).toBe('the rule prompt')
+    expect(cli.last.args.slice(0, 3)).toEqual(['-p', '--output-format', 'json'])
   })
 
-  it('limits the query to a single turn', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
+  it.each([
+    ['answers in a single turn', '--max-turns', '1'],
+    ['runs with extended thinking off for speed', '--thinking', 'disabled'],
+    ["leaves Claude Code's own system prompt out", '--system-prompt', ''],
+    ['has no built-in tools', '--tools', ''],
+    ['is denied any tool call', '--permission-mode', 'dontAsk'],
+  ])('%s', async (_, flag, value) => {
+    const cli = captureCli()
 
-    await client.reason('prompt')
+    await claudeCode(cli.deps).reason('prompt')
 
-    expect(capture.last?.options?.maxTurns).toBe(1)
+    expect(valueOf(cli.last.args, flag)).toBe(value)
   })
 
-  it('disables the built-in tool set so no tool reaches the prompt', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
+  it.each([
+    ['does not inherit user or project settings', '--setting-sources='],
+    ['loads no MCP servers or account connectors', '--strict-mcp-config'],
+    ['leaves no session in the project history', '--no-session-persistence'],
+  ])('%s', async (_, flag) => {
+    const cli = captureCli()
 
-    await client.reason('prompt')
+    await claudeCode(cli.deps).reason('prompt')
 
-    expect(capture.last?.options?.tools).toEqual([])
+    expect(cli.last.args).toContain(flag)
   })
 
-  it('disables extended thinking for fast turnaround', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
+  it('turns off side calls, and auto-memory so the supervised agent cannot steer its validator', async () => {
+    const cli = captureCli()
 
-    await client.reason('prompt')
+    await claudeCode(cli.deps).reason('prompt')
 
-    expect(capture.last?.options?.thinking).toEqual({ type: 'disabled' })
-  })
-
-  it('denies any tool call at the permission layer via dontAsk', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.permissionMode).toBe('dontAsk')
-  })
-
-  it('disables auto-memory so the supervised agent cannot steer its validator', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.settings).toMatchObject({
+    expect(JSON.parse(valueOf(cli.last.args, '--settings') ?? '')).toEqual({
       autoMemoryEnabled: false,
-    })
-  })
-
-  it('turns off the CLI side calls that a verdict does not use', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.settings).toMatchObject({
       env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
     })
   })
 
-  it('does not inherit host project or user settings', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.settingSources).toEqual([])
-  })
-
-  it('loads no MCP servers, so no account connector reaches the prompt', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.strictMcpConfig).toBe(true)
-    expect(capture.last?.options?.mcpServers).toEqual({})
-  })
-
-  it('does not persist sessions to disk so validator runs do not pollute project history', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.persistSession).toBe(false)
-  })
-
   it('parses a verdict from a fenced code block', async () => {
-    const client = claudeCode({
-      queryFn: fakeQuery({
-        result: '```json\n{"kind":"pass","reason":"fine"}\n```',
-      }),
-    })
+    const client = claudeCode(
+      fakeCli({ result: '```json\n{"kind":"pass","reason":"fine"}\n```' }),
+    )
 
     const verdict = await client.reason('prompt')
 
     expect(verdict).toEqual({ kind: 'pass', reason: 'fine' })
   })
 
-  it('returns a fail-closed violation when the response is not valid JSON', async () => {
-    const client = claudeCode({
-      queryFn: fakeQuery({ result: 'not valid json at all' }),
-    })
-
-    const verdict = await client.reason('prompt')
+  it.each([
+    ['is not valid JSON', 'not valid json at all', /could not parse/],
+    [
+      'is neither pass nor violation',
+      '{"kind":"maybe","reason":"unsure"}',
+      /unexpected shape/,
+    ],
+    ['is not a string', { oops: 'an object' }, /expected string result/],
+  ])('blocks when the response %s', async (_, result, reason) => {
+    const verdict = await claudeCode(fakeCli({ result })).reason('prompt')
 
     expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/parse|invalid|json/i)
+    expect(verdict.reason).toMatch(reason)
   })
 
-  it('returns a fail-closed violation when verdict is not pass or violation', async () => {
-    const client = claudeCode({
-      queryFn: fakeQuery({ result: '{"kind":"maybe","reason":"unsure"}' }),
-    })
+  it('blocks with the message of a run the CLI marks as an error', async () => {
+    const client = claudeCode(
+      fakeCli({ result: 'Not logged in', is_error: true }, 'code 1'),
+    )
 
     const verdict = await client.reason('prompt')
 
-    expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/unexpected|invalid|shape|verdict/i)
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason: 'the claude CLI failed: Not logged in',
+    })
   })
 
-  it('fails closed when the result message has a non-string result', async () => {
+  it('names the kind of error when the CLI gives no message', async () => {
+    const client = claudeCode(
+      fakeCli({ subtype: 'error_max_turns', result: undefined }, 'code 1'),
+    )
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason: 'the claude CLI failed: error_max_turns',
+    })
+  })
+
+  it('blocks with the exit code and stderr when the CLI prints no result', async () => {
     const client = claudeCode({
-      queryFn: fakeQuery({ result: { oops: 'this should be a string' } }),
+      findCli: () => '/found/claude',
+      runCli: () =>
+        Promise.resolve({
+          stdout: 'plain text\n',
+          stderr: "error: unknown option '--thinking'",
+          exit: 'code 1',
+        }),
     })
 
     const verdict = await client.reason('prompt')
 
-    expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/result|string|shape/i)
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason:
+        "the claude CLI exited with code 1: error: unknown option '--thinking'",
+    })
+  })
+
+  it('finds the result among other lines the CLI prints', async () => {
+    const { stdout } = printed({ result: '{"kind":"pass","reason":"ok"}' })
+    const client = claudeCode({
+      findCli: () => '/found/claude',
+      runCli: () =>
+        Promise.resolve({
+          stdout: `[notice] {"model":"x"}\n{"type":"system"}\n${stdout}`,
+          stderr: '',
+        }),
+    })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict).toEqual({ kind: 'pass', reason: 'ok' })
+  })
+
+  it('looks up the CLI its `executable` option names', async () => {
+    const cli = captureCli()
+    const client = claudeCode({
+      ...cli.deps,
+      executable: 'project',
+      findCli: (name, executable) => `/${executable}/${name}`,
+    })
+
+    await client.reason('prompt')
+
+    expect(cli.last.executable).toBe('/project/claude')
+  })
+
+  it('blocks the action when there is no claude CLI to run', async () => {
+    const client = claudeCode({
+      ...fakeCli({}),
+      findCli: () => {
+        throw new Error('no `claude` CLI found')
+      },
+    })
+
+    const verdict = await client.reason('prompt')
+
+    expect(verdict).toEqual({
+      kind: 'violation',
+      reason: 'no `claude` CLI found',
+    })
+  })
+
+  it('asks for the configured model at the configured effort', async () => {
+    const cli = captureCli()
+    const client = claudeCode({ ...cli.deps, model: 'opus', effort: 'xhigh' })
+
+    await client.reason('prompt')
+
+    expect(valueOf(cli.last.args, '--model')).toBe('opus')
+    expect(valueOf(cli.last.args, '--effort')).toBe('xhigh')
+  })
+
+  it("keeps the CLI's own model, effort and prompt caching when none is configured", async () => {
+    const cli = captureCli()
+
+    await claudeCode(cli.deps).reason('prompt')
+
+    expect(cli.last.args).not.toContain('--model')
+    expect(cli.last.args).not.toContain('--effort')
+    expect(cli.last.env).toBeUndefined()
+  })
+
+  it('turns prompt caching off in the CLI environment', async () => {
+    const cli = captureCli()
+
+    await claudeCode({ ...cli.deps, promptCaching: false }).reason('prompt')
+
+    expect(cli.last.env).toEqual({ DISABLE_PROMPT_CACHING: '1' })
   })
 
   it('records no meta when the result carries no modelUsage ledger', async () => {
-    const client = claudeCode({
-      queryFn: fakeQuery({
-        result: '{"kind":"pass","reason":"ok"}',
-        usage: { input_tokens: 204, output_tokens: 19 },
-      }),
-    })
+    const client = claudeCode(
+      fakeCli({ usage: { input_tokens: 204, output_tokens: 19 } }),
+    )
 
     const verdict = await client.reason('prompt')
 
     expect(verdict.meta).toBeUndefined()
   })
 
-  it('does not pass an env option (SDK handles session context)', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.env).toBeUndefined()
-  })
-
-  it('runs the validator on the CLI at the given executable path', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({
-      queryFn: capture.fn,
-      executable: '/opt/claude/bin/claude',
-    })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.pathToClaudeCodeExecutable).toBe(
-      '/opt/claude/bin/claude',
-    )
-  })
-
-  it("resolves the 'system' executable to the installed claude CLI", async () => {
-    const capture = captureQuery()
-    const client = claudeCode({
-      queryFn: capture.fn,
-      executable: 'system',
-      findCli: (name) => `/usr/local/bin/${name}`,
-    })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.pathToClaudeCodeExecutable).toBe(
-      '/usr/local/bin/claude',
-    )
-  })
-
-  it('blocks the action when no system claude CLI is installed', async () => {
-    const client = claudeCode({
-      queryFn: fakeQuery({ result: '{"kind":"pass","reason":"ok"}' }),
-      executable: 'system',
-      findCli: () => {
-        throw new Error('no system `claude` CLI on PATH')
-      },
-    })
-
-    const verdict = await client.reason('prompt')
-
-    expect(verdict.kind).toBe('violation')
-    expect(verdict.reason).toMatch(/no system `claude` CLI on PATH/)
-  })
-
-  it('asks for the configured model', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn, model: 'opus' })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.model).toBe('opus')
-  })
-
-  it('asks at the configured effort', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({ queryFn: capture.fn, effort: 'xhigh' })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.effort).toBe('xhigh')
-  })
-
-  it('turns prompt caching off in the CLI environment, keeping the rest of it', async () => {
-    const capture = captureQuery()
-    const client = claudeCode({
-      queryFn: capture.fn,
-      promptCaching: false,
-      env: { HOME: '/home/someone' },
-    })
-
-    await client.reason('prompt')
-
-    expect(capture.last?.options?.env).toEqual({
-      HOME: '/home/someone',
-      DISABLE_PROMPT_CACHING: '1',
-    })
-  })
-
-  it('records one usage row per model from the SDK modelUsage ledger', async () => {
+  it('records one usage row per model from the modelUsage ledger', async () => {
     // real results carry aggregate `usage` alongside `modelUsage`
-    const client = claudeCode({
-      queryFn: fakeQuery({
-        result: '{"kind":"pass","reason":"ok"}',
+    const client = claudeCode(
+      fakeCli({
         usage: { input_tokens: 204, output_tokens: 19 },
         modelUsage: {
           'claude-haiku-4-5-20251001': {
@@ -284,7 +244,7 @@ describe('claudeCode', () => {
           },
         },
       }),
-    })
+    )
 
     const verdict = await client.reason('prompt')
 
@@ -309,64 +269,44 @@ describe('claudeCode', () => {
   })
 })
 
-type CapturedArgs = {
-  prompt: string
-  options?: ClaudeQueryOptions
+function valueOf(args: readonly string[], flag: string): string | undefined {
+  const at = args.indexOf(flag)
+  return at === -1 ? undefined : args[at + 1]
 }
 
-function captureQuery() {
-  const state: { last?: CapturedArgs } = {}
-  const fn = (args: CapturedArgs) => {
-    state.last = args
-    return asyncStream([
-      {
-        type: 'result' as const,
-        subtype: 'success' as const,
-        result: '{"kind":"pass","reason":""}',
-      },
-    ])
-  }
+function captureCli() {
+  const calls: CliCall[] = []
   return {
-    fn,
-    get last() {
-      return state.last
+    deps: {
+      findCli: () => '/found/claude',
+      runCli: (call: CliCall) => {
+        calls.push(call)
+        return Promise.resolve(printed({}))
+      },
+    },
+    get last(): CliCall {
+      const call = calls.at(-1)
+      if (!call) throw new Error('the CLI was not run')
+      return call
     },
   }
 }
 
-function fakeQuery(
-  opts: {
-    result?: unknown
-    usage?: {
-      input_tokens?: number
-      output_tokens?: number
-      cache_read_input_tokens?: number
-      cache_creation_input_tokens?: number
-    }
-    modelUsage?: Record<string, unknown>
-    duration_ms?: number
-  } = {},
-) {
-  return () =>
-    asyncStream([
-      {
-        type: 'result' as const,
-        subtype: 'success' as const,
-        result: opts.result ?? '{"kind":"pass","reason":""}',
-        ...(opts.usage && { usage: opts.usage }),
-        ...(opts.modelUsage && { modelUsage: opts.modelUsage }),
-        ...(opts.duration_ms !== undefined && {
-          duration_ms: opts.duration_ms,
-        }),
-      },
-    ])
+/** Dependencies whose CLI prints one result message with these fields. */
+function fakeCli(message: Record<string, unknown>, exit?: string) {
+  return {
+    findCli: () => '/found/claude',
+    runCli: () => Promise.resolve({ ...printed(message), exit }),
+  }
 }
 
-function asyncStream<T>(items: readonly T[]): AsyncIterable<T> {
-  return {
-    [Symbol.asyncIterator]: () => {
-      const iter = items[Symbol.iterator]()
-      return { next: () => Promise.resolve(iter.next()) }
-    },
+function printed(message: Record<string, unknown>) {
+  const result = {
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: '{"kind":"pass","reason":""}',
+    ...message,
   }
+  return { stdout: JSON.stringify(result) + '\n', stderr: '' }
 }

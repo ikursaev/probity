@@ -39,17 +39,16 @@ export type RuleEntry = Rule | RuleBlock
  *   write actions whose path matches `files`.
  * - `ai` — optional AI validator to inject into every rule's ctx.
  *   When omitted, the engine uses the validator that pairs with the
- *   selected vendor (e.g. Claude Agent SDK for `claude-code`), which
+ *   selected vendor (e.g. the `claude` CLI for `claude-code`), which
  *   piggybacks on the user's logged-in session. The field is named
  *   `ai` (not `agent`) to disambiguate from `--agent <vendor>`, which
  *   selects the host coding agent.
  * - `validators` — optional settings for the vendors' own validators,
- *   keyed by `--agent` vendor: which CLI each runs on (the one the SDK
- *   bundles, or the one installed on the machine), the model and
+ *   keyed by `--agent` vendor: which CLI each runs on (the one
+ *   installed on the machine, or a copy in the project), the model and
  *   effort, and for Claude Code prompt caching. Only the entry of the
- *   vendor
- *   in use applies, so one config serves every agent that works in
- *   the project. Ignored when `ai` is set.
+ *   vendor in use applies, so one config serves every agent that works
+ *   in the project. Ignored when `ai` is set.
  */
 export type Config = {
   rules: readonly RuleEntry[]
